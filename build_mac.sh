@@ -12,7 +12,7 @@ ARCH="$(uname -m)"
 APP="dist/LlamaLauncher.app"
 
 echo "==> [1/4] 生成 macOS 图标 assets/app_icon.icns"
-ICONSET="$ROOT/build/iconset"
+ICONSET="$ROOT/build/app_icon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
