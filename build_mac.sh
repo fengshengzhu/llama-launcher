@@ -26,7 +26,7 @@ echo "==> [2/4] 安装依赖"
 "$PYTHON" -m pip install -q -r requirements.txt pyinstaller
 
 echo "==> [3/4] PyInstaller 构建 .app"
-"$PYTHON" -m PyInstaller --noconfirm --onefile --windowed \
+"$PYTHON" -m PyInstaller --noconfirm --onedir --windowed \
   --name LlamaLauncher --icon assets/app_icon.icns \
   --distpath dist --workpath build --specpath . main.py
 
