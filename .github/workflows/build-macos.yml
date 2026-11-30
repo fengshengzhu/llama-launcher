@@ -1,0 +1,76 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '要上传到的 Release tag（已有 Release 会追加附件）'
+        type: string
+        required: true
+        default: 'v1.0.0'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-latest
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      PYTHON: python
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build .app
+        run: bash build_mac.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LlamaLauncher-mac-${{ matrix.arch }}
+          path: dist/LlamaLauncher-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach to Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -lh *.zip
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip --clobber
+          else
+            gh release create "$TAG" *.zip --title "LlamaLauncher $TAG" --generate-notes
+          fi

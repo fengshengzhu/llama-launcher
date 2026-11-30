@@ -20,6 +20,17 @@
 
 源码运行方式见下一节。
 
+## macOS 免安装版（推荐）
+
+从 [GitHub Releases](https://github.com/fengshengzhu/llama-launcher/releases/latest) 下载对应芯片的压缩包：
+
+- Apple Silicon（M1/M2/M3/M4）：`LlamaLauncher-mac-arm64.zip`
+- Intel Mac：`LlamaLauncher-mac-x86_64.zip`
+
+解压后把 `LlamaLauncher.app` 拖进「应用程序」目录即可。`llama-server` 建议在界面中点击「浏览」手动选择，或设置环境变量 `LLAMA_SERVER_PATH`。
+
+> 应用未经 Apple 签名与公证，首次打开可能提示「无法验证开发者」。可在「系统设置 → 隐私与安全性」中点「仍要打开」，或先执行 `xattr -cr /Applications/LlamaLauncher.app` 再打开。
+
 ## 安装与运行（源码）
 
 ```bash
@@ -61,7 +72,9 @@ python main.py
 llama-launcher/
 ├── main.py                     # 入口（含单实例、异常钩子、--self-test）
 ├── requirements.txt
-├── build.bat                   # 一键打包 exe
+├── build.bat                   # Windows 一键打包 exe
+├── build_mac.sh                # macOS 一键打包 .app
+├── .github/workflows/          # GitHub Actions 双架构 macOS 构建
 ├── assets/                     # 图标与生成脚本
 ├── tests/smoke_test.py         # 回归测试
 ├── llama_launcher/
@@ -102,6 +115,19 @@ type %LLAMA_LAUNCHER_SELFTEST_FILE%
 看到 `{"ok": true, ...}` 即表示 exe 内界面可正常创建。图标可用 `python assets/make_icon.py` 重新生成（需 Pillow）。
 
 把 `llama-server.exe` 放在 exe 同目录或 `bin/` 下即可被自动检测；模型文件仍通过界面选择。单文件模式每次启动需解压到临时目录，首次打开约 1–2 秒属正常现象。
+
+## 打包为 macOS app
+
+在 Mac 上执行：
+
+```bash
+python -m pip install -r requirements.txt
+bash build_mac.sh
+```
+
+脚本会生成 `.icns` 图标、构建 `dist/LlamaLauncher.app`、离屏自检，并压缩为 `dist/LlamaLauncher-mac-<架构>.zip`（`arm64` 或 `x86_64`）。需要 macOS 自带的 `sips` / `iconutil` 工具（Xcode Command Line Tools）。
+
+云端自动构建已配置：推送 `v*` 标签或在 Actions 页面手动运行 `Build macOS App`，两个架构的 zip 会自动附加到对应 Release。
 
 ## 已知限制
 
