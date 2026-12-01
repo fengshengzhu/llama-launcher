@@ -70,6 +70,20 @@ def _self_test() -> int:
     window.show()
     app.processEvents()
     command = window.current_command()
+
+    # 三个新增窗口应能离屏创建，且不触发任何网络 / 磁盘扫描
+    from llama_launcher.ui.chat_panel import ChatDialog  # noqa: PLC0415
+    from llama_launcher.ui.model_library import ModelLibraryDialog  # noqa: PLC0415
+    from llama_launcher.ui.sync_dialog import SyncDialog  # noqa: PLC0415
+    dialogs = [
+        ChatDialog(window, window.theme),
+        ModelLibraryDialog(window, [], ""),
+        SyncDialog(window, None),
+    ]
+    for dialog in dialogs:
+        dialog.close()
+        dialog.deleteLater()
+
     result = {
         "ok": True,
         "version": __version__,
@@ -78,6 +92,7 @@ def _self_test() -> int:
         "presets": len(window.presets),
         "command_has_no_public_flag": "--public" not in command,
         "preview": window.command_edit.toPlainText()[:300],
+        "new_dialogs": len(dialogs),
     }
     output = os.environ.get("LLAMA_LAUNCHER_SELFTEST_FILE")
     if output:

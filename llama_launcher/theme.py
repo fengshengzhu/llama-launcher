@@ -180,6 +180,22 @@ QWidget#ParamRow[active="false"] QDoubleSpinBox,
 QWidget#ParamRow[active="false"] QComboBox {{ color: {muted}; }}
 QWidget#ParamRow:hover {{ background: {surface_alt}; border-radius: 7px; }}
 QLabel#ParamFlag {{ color: {faint}; font-size: 11px; }}
+QLabel#ParamWarn {{ color: {warning}; font-size: 13px; background: transparent; }}
+QWidget#ParamRow[unsupported="true"] QLabel#ParamFlag {{ color: {warning}; }}
+
+QTableWidget {{
+    background: {input}; color: {text};
+    border: 1px solid {border}; border-radius: 8px;
+    gridline-color: {border_soft};
+    selection-background-color: {selection}; selection-color: {text};
+}}
+QTableWidget::item {{ padding: 6px 8px; }}
+QHeaderView::section {{
+    background: {surface_alt}; color: {muted};
+    border: none; border-bottom: 1px solid {border};
+    padding: 7px 9px; font-weight: 600;
+}}
+QTableCornerButton::section {{ background: {surface_alt}; border: none; }}
 
 QTabWidget::pane {{
     background: {surface}; border: 1px solid {border_soft};

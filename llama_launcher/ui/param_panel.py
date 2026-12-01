@@ -32,12 +32,22 @@ class ParamRow(QWidget):
 
         caption = QVBoxLayout()
         caption.setSpacing(0)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(5)
         label = QLabel(spec.label)
         label.setObjectName("ParamLabel")
         label.setMinimumWidth(155)
         tooltip = spec.tip + (f"\n命令行：{spec.flag}" if spec.flag else "")
         label.setToolTip(tooltip.strip())
-        caption.addWidget(label)
+        title_row.addWidget(label)
+        self.warn = QLabel("⚠")
+        self.warn.setObjectName("ParamWarn")
+        self.warn.setToolTip("此参数未出现在当前 llama-server 的 --help 中，可能已被移除或改名；"
+                             "勾选后可能导致启动失败。点击「同步参数」查看详情。")
+        self.warn.hide()
+        title_row.addWidget(self.warn)
+        title_row.addStretch(1)
+        caption.addLayout(title_row)
         flag = QLabel(spec.flag)
         flag.setObjectName("ParamFlag")
         flag.setToolTip(label.toolTip())
@@ -177,6 +187,10 @@ class ParamRow(QWidget):
             self.toggle.blockSignals(False)
         self._sync_active()
 
+    def set_unsupported(self, unsupported: bool) -> None:
+        self.warn.setVisible(unsupported)
+        self.setProperty("unsupported", "true" if unsupported else "false")
+
     def matches(self, query: str, only_enabled: bool) -> bool:
         if only_enabled and self.spec.kind != "flag" and not self.toggle.isChecked():
             return False
@@ -293,6 +307,11 @@ class ParamPanel(QWidget):
 
     def reset(self) -> None:
         self.apply_values(default_values())
+
+    def set_unsupported_flags(self, flags: set[str]) -> None:
+        """标出当前 llama-server 已不认识的参数，避免用户勾选后启动失败。"""
+        for row in self.rows.values():
+            row.set_unsupported(row.spec.flag in flags)
 
     def enabled_count(self) -> int:
         values = self.values()

@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..config import ConfigManager
+from ..gguf import GGUFError, read_metadata
+from ..help_sync import HelpCache, HelpProbe, SyncReport, diff_report, parse_help
 from ..params import (
     SPECS, build_command, normalize_values, parse_extra_args, redact_command, shell_join,
 )
@@ -26,9 +28,12 @@ from ..platform_utils import (
 )
 from ..runner import MAX_LOG_LINE, HealthChecker, ServerRunner, server_url
 from ..theme import ThemeManager
+from .chat_panel import ChatDialog
 from .common import card, env_row, field_row, make_button
+from .model_library import ModelLibraryDialog
 from .param_panel import ParamPanel
 from .preset_panel import PresetPanel
+from .sync_dialog import SyncDialog
 
 MAX_LOG_LINES = 3000
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -52,6 +57,12 @@ class MainWindow(QMainWindow):
         self.theme.apply()
         self.runner = ServerRunner(self)
         self.health = HealthChecker(self)
+        self.help_cache = HelpCache(self.config.dir)
+        self.help_probe = HelpProbe(self)
+        self._sync_dialog: SyncDialog | None = None
+        self._model_library: ModelLibraryDialog | None = None
+        self._chat_dialog: ChatDialog | None = None
+        self._last_sync_report: SyncReport | None = None
 
         self._log_entries: list[tuple[str, str, str]] = []
         self._log_formats: dict[str, QTextCharFormat] = {}
@@ -203,6 +214,10 @@ class MainWindow(QMainWindow):
         browse_model.setFixedWidth(58)
         browse_model.clicked.connect(self._browse_model)
         model_row.addWidget(browse_model)
+        library = make_button("模型库", "flat")
+        library.setToolTip("扫描本地 GGUF，查看参数量 / 量化 / 上下文并选用")
+        library.clicked.connect(self._open_model_library)
+        model_row.addWidget(library)
         layout.addLayout(model_row)
 
         self.model_status = QLabel("尚未选择模型")
@@ -242,6 +257,10 @@ class MainWindow(QMainWindow):
         self.enabled_badge.setObjectName("Badge")
         header.addWidget(self.enabled_badge)
         header.addStretch(1)
+        sync = make_button("同步参数", "flat")
+        sync.setToolTip("读取 llama-server --help，标出失效参数并发现上游新增参数")
+        sync.clicked.connect(self._open_sync_dialog)
+        header.addWidget(sync)
         reset = make_button("恢复默认", "flat")
         reset.clicked.connect(self._reset_params)
         header.addWidget(reset)
@@ -263,6 +282,10 @@ class MainWindow(QMainWindow):
         title.setObjectName("SectionTitle")
         header.addWidget(title)
         header.addStretch(1)
+        chat = make_button("对话测试", "flat")
+        chat.setToolTip("直接向 /v1/chat/completions 发一条消息，验证模型能否推理")
+        chat.clicked.connect(self._open_chat_dialog)
+        header.addWidget(chat)
         clear = make_button("清空日志", "flat")
         clear.clicked.connect(self._clear_log)
         copy = make_button("复制命令", "flat")
@@ -339,6 +362,8 @@ class MainWindow(QMainWindow):
         self.runner.process_finished.connect(self._on_process_finished)
         self.runner.process_error.connect(self._on_process_error)
         self.health.result.connect(self._on_health_result)
+        self.help_probe.finished.connect(self._on_help_output)
+        self.help_probe.failed.connect(self._on_help_failed)
         self.theme.mode_changed.connect(self._on_theme_changed)
         self.theme.palette_changed.connect(lambda _dark: self._recolor_log())
 
@@ -358,6 +383,11 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(QByteArray.fromHex(bytes(str(geometry_hex), "ascii")))
             except (TypeError, ValueError):
                 pass
+        # 上次的参数同步结果：只在二进制一致时沿用失效标记，避免误标
+        cached = self.help_cache.load()
+        if cached and cached.ok and cached.binary == self.binary_edit.text().strip():
+            self._last_sync_report = cached
+            self.param_panel.set_unsupported_flags(set(cached.missing))
 
     def _collect_settings(self) -> dict:
         settings = dict(self.settings)
@@ -373,6 +403,13 @@ class MainWindow(QMainWindow):
         return settings
 
     def closeEvent(self, event) -> None:
+        self.help_probe.cancel()
+        self.health.cancel()
+        for dialog in (self._chat_dialog, self._model_library, self._sync_dialog):
+            if dialog is not None:
+                dialog.close()
+        if self._chat_dialog is not None:
+            self._chat_dialog.client.cancel()
         if self.runner.is_running:
             answer = QMessageBox.question(
                 self, "服务仍在运行",
@@ -468,6 +505,11 @@ class MainWindow(QMainWindow):
             self.model_status.setObjectName("Hint")
         else:
             valid, info = inspect_model(path)
+            if valid:
+                try:
+                    info = read_metadata(path).summary()
+                except GGUFError:
+                    pass  # 只做魔数校验，元数据读不到时退回基础描述
             self.model_status.setText(("已就绪 · " if valid else "") + info)
             self.model_status.setObjectName("StatusOk" if valid else "StatusBad")
         self.model_status.style().unpolish(self.model_status)
@@ -487,6 +529,7 @@ class MainWindow(QMainWindow):
         self._elapsed.start()
         self._uptime_timer.start()
         self._update_uptime()
+        self._update_chat_service()
         self._append_log("[启动器] 进程已启动，等待服务就绪…", "ok")
 
     def _update_uptime(self) -> None:
@@ -745,6 +788,135 @@ class MainWindow(QMainWindow):
             self.model_edit.setText(path)
             self._refresh_model_status()
 
+    # ------------------------------------------------- 模型库 / 参数同步 / 对话测试
+    def _model_directories(self) -> list[str]:
+        candidates = (
+            self.settings.get("last_model_dir") or "",
+            os.path.dirname(self.model_edit.text().strip()) if self.model_edit.text().strip() else "",
+            os.path.join(os.path.expanduser("~"), "Downloads"),
+            os.path.join(os.path.expanduser("~"), "models"),
+            os.path.expanduser("~"),
+        )
+        result: list[str] = []
+        for path in candidates:
+            if path and os.path.isdir(path) and path not in result:
+                result.append(path)
+        return result
+
+    def _open_model_library(self) -> None:
+        if self._model_library is None:
+            dialog = ModelLibraryDialog(self, self._model_directories(),
+                                        self.model_edit.text().strip())
+            dialog.model_selected.connect(self._on_model_selected)
+            dialog.apply_recommended.connect(self._apply_recommended)
+            self._model_library = dialog
+        else:
+            self._model_library.set_current_path(self.model_edit.text().strip())
+        self._show_dialog(self._model_library)
+
+    def _on_model_selected(self, path: str) -> None:
+        self.settings["last_model_dir"] = os.path.dirname(path)
+        self.model_edit.setText(path)
+        self._refresh_model_status()
+        self._set_status_text(f"已选用模型：{os.path.basename(path)}")
+        self._append_log(f"[启动器] 已选用模型：{os.path.basename(path)}", "accent")
+
+    def _apply_recommended(self, values: dict) -> None:
+        current = normalize_values(self.param_panel.values())
+        for key, value in values.items():
+            current[key] = value
+            if f"{key}__enabled" in current:
+                current[f"{key}__enabled"] = True
+        self.param_panel.apply_values(current)
+        self._append_log("[启动器] 已按模型元数据应用建议参数（上下文长度）", "accent")
+        self._set_status_text("已应用模型建议参数，GPU 层数请按显存自行调整")
+
+    def _open_sync_dialog(self) -> None:
+        if self._sync_dialog is None:
+            dialog = SyncDialog(self, self._last_sync_report)
+            dialog.rescan_requested.connect(self._run_help_sync)
+            dialog.append_extra.connect(self._append_to_extra)
+            self._sync_dialog = dialog
+        self._show_dialog(self._sync_dialog)
+        self._run_help_sync()
+
+    def _run_help_sync(self) -> None:
+        binary = self.binary_edit.text().strip() or find_binary()
+        if not binary or not os.path.isfile(binary):
+            self._on_help_failed("请先选择有效的 llama-server 可执行文件")
+            return
+        self._sync_binary = binary
+        if self._sync_dialog is not None:
+            self._sync_dialog.summary.setText("正在读取 llama-server --help …")
+        if not self.help_probe.start(binary):
+            self._set_status_text("无法启动 --help 探测")
+
+    def _on_help_output(self, text: str) -> None:
+        options = parse_help(text)
+        if len(options) < 5:
+            self._on_help_failed("--help 输出中没有解析出足够的参数，请确认该文件是 llama-server")
+            return
+        version = self._probe_cache.get(getattr(self, "_sync_binary", ""), "")
+        report = diff_report(options, binary=getattr(self, "_sync_binary", ""), version=version)
+        self._apply_sync_report(report, persist=True)
+
+    def _on_help_failed(self, message: str) -> None:
+        if self._sync_dialog is not None:
+            self._sync_dialog.summary.setText(f"检测失败：{message}")
+        self._set_status_text(message)
+
+    def _apply_sync_report(self, report: SyncReport, persist: bool) -> None:
+        self._last_sync_report = report
+        if self._sync_dialog is not None:
+            self._sync_dialog.set_report(report)
+        self.param_panel.set_unsupported_flags(set(report.missing) if report.ok else set())
+        if not persist:
+            return
+        try:
+            self.help_cache.save(report)
+        except OSError as error:
+            self._set_status_text(f"同步结果未能保存：{error}")
+        self._append_log(
+            f"[启动器] 参数同步完成：上游 {report.count} 项，新增 {len(report.added)} 项，"
+            f"可能失效 {len(report.missing)} 项", "accent",
+        )
+        self._set_status_text(
+            f"参数同步完成：{len(report.missing)} 项可能失效已标记"
+            if report.missing else "参数同步完成：本地参数均受当前版本支持"
+        )
+
+    def _append_to_extra(self, flag: str) -> None:
+        tokens = self.extra_edit.text().split()
+        if flag in tokens:
+            self._set_status_text(f"{flag} 已在额外参数中")
+            return
+        updated = (self.extra_edit.text().strip() + " " + flag).strip()
+        if len(updated) > 8000:
+            self._set_status_text("额外参数已达长度上限，无法继续追加")
+            return
+        self.extra_edit.setText(updated)
+        self._set_status_text(f"已追加 {flag}；如该参数需要取值，请在「额外参数」里补上")
+
+    def _open_chat_dialog(self) -> None:
+        if self._chat_dialog is None:
+            self._chat_dialog = ChatDialog(self, self.theme)
+        self._update_chat_service()
+        self._show_dialog(self._chat_dialog)
+
+    def _update_chat_service(self) -> None:
+        if self._chat_dialog is None:
+            return
+        values = normalize_values(self.param_panel.values())
+        api_key = str(values.get("api_key") or "")
+        alias = str(values.get("alias") or "")
+        self._chat_dialog.set_service(self.runner.is_running, self._url(), api_key, alias)
+
+    @staticmethod
+    def _show_dialog(dialog) -> None:
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     # ---------------------------------------------------------------- 运行控制
     def _start_server(self) -> None:
         if self.runner.is_running:
@@ -797,6 +969,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"[启动器] 进程结束：{status}（退出码 {code}）", "ok" if code == 0 else "bad")
         self._set_status(f"服务已停止（退出码 {code}）", "bad" if code else "muted")
         self._set_running_ui(False)
+        self._update_chat_service()
 
     def _on_process_error(self, message: str) -> None:
         self._append_log("[启动器] " + message, "bad")
@@ -840,8 +1013,9 @@ class MainWindow(QMainWindow):
             f"<b>llama.cpp Launcher v{__version__}</b><br><br>"
             "跨平台 llama.cpp 图形启动器：<br>"
             "• macOS / Windows / Linux<br>"
-            "• 结构化启动参数、搜索与启用态管理<br>"
+            "• 结构化启动参数、搜索、启用态与上游 --help 差异检测<br>"
             "• 参数预设（含导入 / 导出）与深浅色主题<br>"
+            "• GGUF 模型库（参数量 / 量化 / 上下文）与内置对话测试<br>"
             "• 实时日志、健康检查、端口预检与单实例保护<br><br>"
             f"系统：{html.escape(platform.system())} {html.escape(platform.release())}<br>"
             f"配置目录：{html.escape(self.config.dir)}<br>"
