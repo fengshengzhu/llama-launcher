@@ -7,9 +7,14 @@ import os
 from PySide6.QtCore import QObject, QProcess, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from .platform_utils import validate_host
+
+MAX_LOG_LINE = 4000
+MAX_BUFFER_CHARS = 16000
+
 
 def normalize_host(host: str) -> str:
-    host = (host or "127.0.0.1").strip()
+    host = validate_host(host)
     if host in {"0.0.0.0", "::", "*"}:
         return "127.0.0.1"
     return host
@@ -19,7 +24,11 @@ def server_url(host: str, port: int) -> str:
     host = normalize_host(host)
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    return f"http://{host}:{int(port)}"
+    try:
+        port = min(65535, max(1, int(port)))
+    except (TypeError, ValueError):
+        port = 8080
+    return f"http://{host}:{port}"
 
 
 class ServerRunner(QObject):
@@ -109,8 +118,12 @@ class ServerRunner(QObject):
             self._buffer = ""
         else:
             self._buffer = lines.pop() if lines else self._buffer
+        # 无换行的大块输出不能无限堆积，强制按上限切分
+        while len(self._buffer) > MAX_BUFFER_CHARS:
+            chunk, self._buffer = self._buffer[:MAX_LOG_LINE], self._buffer[MAX_LOG_LINE:]
+            self.output_received.emit(chunk.rstrip())
         for line in lines:
-            self.output_received.emit(line.rstrip())
+            self.output_received.emit(line[:MAX_LOG_LINE].rstrip())
 
     def _on_state_changed(self, state: QProcess.ProcessState) -> None:
         if state == QProcess.ProcessState.Running and not self._started_emitted:
@@ -120,7 +133,7 @@ class ServerRunner(QObject):
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
         self._kill_timer.stop()
         if self._buffer.strip():
-            self.output_received.emit(self._buffer.rstrip())
+            self.output_received.emit(self._buffer[:MAX_LOG_LINE].rstrip())
             self._buffer = ""
         status = "正常退出" if exit_status == QProcess.ExitStatus.NormalExit else "异常退出"
         if self._stopping:

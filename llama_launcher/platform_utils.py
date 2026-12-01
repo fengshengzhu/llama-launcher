@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -13,6 +14,20 @@ from typing import Iterable
 
 RELEASE_URL = "https://github.com/ggml-org/llama.cpp/releases"
 GGUF_MAGIC = b"GGUF"
+_HOST_CHARS = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def validate_host(host: str) -> str:
+    """规范化监听地址，拒绝 URL 元字符与超长输入，非法值回退本机回环地址。"""
+    value = (host or "127.0.0.1").strip()
+    if not value or len(value) > 253:
+        return "127.0.0.1"
+    # 拒绝 / \ @ ? # 空白及控制字符，避免 host 被拼成指向其它主机的 URL
+    if any(ch in value for ch in "/\\@?# \t\r\n") or any(ord(ch) < 32 for ch in value):
+        return "127.0.0.1"
+    if not _HOST_CHARS.fullmatch(value):
+        return "127.0.0.1"
+    return value
 
 
 def server_name() -> str:
@@ -124,8 +139,8 @@ def inspect_model(path: str) -> tuple[bool, str]:
 
 def port_available(host: str, port: int) -> tuple[bool, str]:
     """启动前探测端口是否可绑定，避免 llama-server 启动后才报地址占用。"""
-    host = (host or "127.0.0.1").strip()
-    if host in {"0.0.0.0", "*", "::"}:
+    host = validate_host(host)
+    if host == "0.0.0.0":
         host = "0.0.0.0"
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:

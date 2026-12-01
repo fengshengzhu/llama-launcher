@@ -229,8 +229,10 @@ QSplitter::handle:vertical {{ height: 6px; }}
 
 def _check_icon_path() -> str:
     """生成白色对勾小图标，让复选框选中态有明确标识。"""
-    path = os.path.join(tempfile.gettempdir(), "llama-launcher-check.png")
     try:
+        # 唯一文件名，避免共享临时目录里的固定路径被其它进程替换
+        fd, path = tempfile.mkstemp(prefix="llama-launcher-check-", suffix=".png")
+        os.close(fd)
         image = QImage(16, 16, QImage.Format.Format_ARGB32)
         image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)

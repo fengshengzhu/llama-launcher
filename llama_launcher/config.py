@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import tempfile
 import uuid
 from copy import deepcopy
@@ -15,6 +16,8 @@ from .params import default_values, normalize_values
 
 APP_DIR_NAME = "LlamaLauncher"
 PRESET_FORMAT = "llama-launcher-presets"
+# 导出预设时脱敏额外参数里手写的密钥
+SECRET_ARG_PATTERN = re.compile(r"(--(?:api-key|api-key-file))(?:=|\s+)(\S+)")
 
 
 def config_dir() -> str:
@@ -106,13 +109,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+MAX_CONFIG_BYTES = 5 * 1024 * 1024
+
+
 def _read_json(path: str, fallback: Any) -> Any:
     if not os.path.isfile(path):
         return deepcopy(fallback)
     try:
+        if os.path.getsize(path) > MAX_CONFIG_BYTES:
+            return deepcopy(fallback)
         with open(path, "r", encoding="utf-8") as handle:
             return json.load(handle)
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         return deepcopy(fallback)
 
 
@@ -124,6 +132,10 @@ def _write_json(path: str, payload: Any) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
         os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)  # 配置可能含 API Key，POSIX 下仅属主可读写
+        except OSError:
+            pass
     except BaseException:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -193,8 +205,15 @@ class ConfigManager:
             {
                 "name": preset.get("name", "未命名预设"),
                 "description": preset.get("description", ""),
-                "values": normalize_values(preset.get("values")),
-                "extra_args": preset.get("extra_args", ""),
+                # 不导出 API Key，避免预设文件被分享时泄露密钥
+                "values": {
+                    key: value
+                    for key, value in normalize_values(preset.get("values")).items()
+                    if not key.startswith("api_key")
+                },
+                "extra_args": SECRET_ARG_PATTERN.sub(
+                    r"\1=******", str(preset.get("extra_args") or "")
+                )[:2000],
             }
             for preset in presets.values()
             if isinstance(preset, dict) and not preset.get("builtin")

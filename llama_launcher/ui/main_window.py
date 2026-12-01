@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import html
 import os
 import platform
+import re
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QElapsedTimer, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QElapsedTimer, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
@@ -16,17 +18,21 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..config import ConfigManager
-from ..params import SPECS, build_command, normalize_values, parse_extra_args, shell_join
-from ..platform_utils import (
-    find_binary, inspect_model, open_download_page, port_available, probe_version, server_name,
+from ..params import (
+    SPECS, build_command, normalize_values, parse_extra_args, redact_command, shell_join,
 )
-from ..runner import HealthChecker, ServerRunner, server_url
+from ..platform_utils import (
+    find_binary, inspect_model, open_download_page, port_available, server_name,
+)
+from ..runner import MAX_LOG_LINE, HealthChecker, ServerRunner, server_url
 from ..theme import ThemeManager
 from .common import card, env_row, field_row, make_button
 from .param_panel import ParamPanel
 from .preset_panel import PresetPanel
 
 MAX_LOG_LINES = 3000
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SECRET_IN_TEXT = re.compile(r"(--(?:api-key|api-key-file))(?:=|\s+)(\S+)")
 
 
 class MainWindow(QMainWindow):
@@ -48,6 +54,9 @@ class MainWindow(QMainWindow):
         self.health = HealthChecker(self)
 
         self._log_entries: list[tuple[str, str, str]] = []
+        self._log_formats: dict[str, QTextCharFormat] = {}
+        self._probe_process: QProcess | None = None
+        self._probe_cache: dict[str, str] = {}
         self._elapsed = QElapsedTimer()
         self._uptime_timer = QTimer(self)
         self._uptime_timer.setInterval(1000)
@@ -266,6 +275,7 @@ class MainWindow(QMainWindow):
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
         self.log_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log_edit.setMaximumBlockCount(MAX_LOG_LINES)  # O(1) 裁剪，避免超限时全量重绘
         self.log_edit.setPlaceholderText("启动服务后，llama-server 的输出会显示在这里…")
         self.command_edit = QPlainTextEdit()
         self.command_edit.setReadOnly(True)
@@ -393,22 +403,63 @@ class MainWindow(QMainWindow):
             label.style().polish(label)
         self.status_dot.setText("●")
 
+    def _set_binary_label(self, text: str, object_name: str) -> None:
+        self.binary_status.setText(text)
+        self.binary_status.setObjectName(object_name)
+        self.binary_status.style().unpolish(self.binary_status)
+        self.binary_status.style().polish(self.binary_status)
+
     def _refresh_binary_status(self) -> None:
         path = self.binary_edit.text().strip()
         if path and os.path.isfile(path):
-            self.binary_status.setText(f"已选择 · {probe_version(path) or '路径有效'}")
-            self.binary_status.setObjectName("StatusOk")
-        else:
-            auto = find_binary()
-            if not path and auto:
-                self.binary_edit.setText(auto)
-                self.binary_status.setText(f"自动找到 · {probe_version(auto) or auto}")
-                self.binary_status.setObjectName("StatusOk")
-            else:
-                self.binary_status.setText("未找到，请手动选择或把 llama-server 放到程序目录 / bin 目录")
-                self.binary_status.setObjectName("Hint")
-        self.binary_status.style().unpolish(self.binary_status)
-        self.binary_status.style().polish(self.binary_status)
+            self._set_binary_label("已选择 · 正在读取版本…", "StatusOk")
+            self._probe_version_async(path, "已选择 · ")
+            return
+        auto = find_binary()
+        if not path and auto:
+            self.binary_edit.setText(auto)
+            self._set_binary_label("自动找到 · 正在读取版本…", "StatusOk")
+            self._probe_version_async(auto, "自动找到 · ")
+            return
+        self._set_binary_label(
+            "未找到，请手动选择或把 llama-server 放到程序目录 / bin 目录", "Hint"
+        )
+
+    def _probe_version_async(self, path: str, prefix: str) -> None:
+        """异步读取 --version，避免同步子进程在 UI 线程最长阻塞 6 秒。"""
+        cached = self._probe_cache.get(path)
+        if cached is not None:
+            self._set_binary_label(prefix + cached, "StatusOk")
+            return
+        if self._probe_process is not None:
+            self._probe_process.kill()
+            self._probe_process.deleteLater()
+            self._probe_process = None
+
+        process = QProcess(self)
+        process.setProgram(path)
+        process.setArguments(["--version"])
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._probe_process = process
+
+        def finished() -> None:
+            raw = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
+            version = next((line.strip()[:160] for line in raw.splitlines() if line.strip()), "")
+            text = version or "路径有效（版本信息不可用）"
+            self._probe_cache[path] = text
+            if self.binary_edit.text().strip() == path:
+                self._set_binary_label(prefix + text, "StatusOk")
+            if self._probe_process is process:
+                self._probe_process = None
+            process.deleteLater()
+
+        process.finished.connect(finished)
+        process.start()
+        QTimer.singleShot(4000, lambda: self._kill_probe(process))
+
+    def _kill_probe(self, process: QProcess) -> None:
+        if self._probe_process is process and process.state() != QProcess.ProcessState.NotRunning:
+            process.kill()
 
     def _refresh_model_status(self) -> None:
         path = self.model_edit.text().strip()
@@ -460,7 +511,8 @@ class MainWindow(QMainWindow):
         )
 
     def _update_command_preview(self) -> None:
-        self.command_edit.setPlainText(shell_join(self.current_command()))
+        # 预览与复制都使用脱敏命令，API Key 不会出现在界面 / 剪贴板
+        self.command_edit.setPlainText(shell_join(redact_command(self.current_command())))
         _extra, error = parse_extra_args(self.extra_edit.text())
         self.extra_warning.setText(error)
         self.extra_warning.setVisible(bool(error))
@@ -469,8 +521,8 @@ class MainWindow(QMainWindow):
         self.env_enabled.setText(f"{count} / {len(SPECS)}")
 
     def _copy_command(self) -> None:
-        QApplication.clipboard().setText(self.command_edit.toPlainText())
-        self._set_status_text("启动命令已复制到剪贴板")
+        QApplication.clipboard().setText(shell_join(redact_command(self.current_command())))
+        self._set_status_text("启动命令已复制到剪贴板（API Key 已隐藏）")
 
     def _set_status_text(self, message: str) -> None:
         self.statusBar().showMessage(message, 3000)
@@ -500,14 +552,16 @@ class MainWindow(QMainWindow):
         return "text"
 
     def _append_log(self, text: str, level: str = "auto") -> None:
+        # 子进程输出可能含控制字符或超长单行，先清洗再入库
+        clean = _CONTROL_CHARS.sub("", text)
+        clean = _SECRET_IN_TEXT.sub(r"\1=******", clean)[:MAX_LOG_LINE]
         stamp = datetime.now().strftime("%H:%M:%S")
-        resolved = self._classify(text) if level == "auto" else level
-        self._log_entries.append((stamp, resolved, text))
+        resolved = self._classify(clean) if level == "auto" else level
+        self._log_entries.append((stamp, resolved, clean))
         if len(self._log_entries) > MAX_LOG_LINES:
             del self._log_entries[: len(self._log_entries) - MAX_LOG_LINES]
-            self._recolor_log()
-            return
-        self._render_log_line(stamp, resolved, text)
+        # setMaximumBlockCount 会自动裁剪旧行，无需每条日志都全量重绘
+        self._render_log_line(stamp, resolved, clean)
 
     def _log_color(self, level: str) -> str:
         c = self.theme.colors
@@ -519,24 +573,32 @@ class MainWindow(QMainWindow):
     def _render_log_line(self, stamp: str, level: str, text: str) -> None:
         cursor = self.log_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        time_fmt = QTextCharFormat()
-        time_fmt.setForeground(QColor(self.theme.colors["faint"]))
+        time_fmt = self._log_formats.get("__time")
+        if time_fmt is None:
+            time_fmt = QTextCharFormat()
+            time_fmt.setForeground(QColor(self.theme.colors["faint"]))
+            self._log_formats["__time"] = time_fmt
         cursor.setCharFormat(time_fmt)
         cursor.insertText(f"[{stamp}] ")
-        text_fmt = QTextCharFormat()
-        text_fmt.setForeground(QColor(self._log_color(level)))
+        text_fmt = self._log_formats.get(level)
+        if text_fmt is None:
+            text_fmt = QTextCharFormat()
+            text_fmt.setForeground(QColor(self._log_color(level)))
+            self._log_formats[level] = text_fmt
         cursor.setCharFormat(text_fmt)
         cursor.insertText(text + "\n")
         self.log_edit.setTextCursor(cursor)
         self.log_edit.ensureCursorVisible()
 
     def _recolor_log(self) -> None:
+        self._log_formats.clear()  # 主题换了颜色，缓存需重建
         self.log_edit.clear()
         for stamp, level, text in self._log_entries:
             self._render_log_line(stamp, level, text)
 
     def _clear_log(self) -> None:
         self._log_entries.clear()
+        self._log_formats.clear()
         self.log_edit.clear()
 
     # ---------------------------------------------------------------- 预设
@@ -717,7 +779,7 @@ class MainWindow(QMainWindow):
 
         command = self.current_command()
         self._clear_log()
-        self._append_log("[启动器] " + shell_join(command), "accent")
+        self._append_log("[启动器] " + shell_join(redact_command(command)), "accent")
         self.tabs.setCurrentIndex(0)
         self._set_status("正在启动…", "muted")
         if not self.runner.start(command, working_dir=os.path.dirname(os.path.abspath(binary))):
@@ -781,7 +843,7 @@ class MainWindow(QMainWindow):
             "• 结构化启动参数、搜索与启用态管理<br>"
             "• 参数预设（含导入 / 导出）与深浅色主题<br>"
             "• 实时日志、健康检查、端口预检与单实例保护<br><br>"
-            f"系统：{platform.system()} {platform.release()}<br>"
-            f"配置目录：{self.config.dir}<br>"
-            f"崩溃日志：{self.config.crash_log_path}",
+            f"系统：{html.escape(platform.system())} {html.escape(platform.release())}<br>"
+            f"配置目录：{html.escape(self.config.dir)}<br>"
+            f"崩溃日志：{html.escape(self.config.crash_log_path)}",
         )

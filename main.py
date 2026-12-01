@@ -19,10 +19,19 @@ from llama_launcher.ui.main_window import MainWindow
 INSTANCE_KEY = "LlamaLauncher.SingleInstance.v1"
 
 
+MAX_CRASH_LOG_BYTES = 512 * 1024
+
+
 def _log_crash(text: str) -> str:
     try:
         path = ConfigManager().crash_log_path
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        # 反复崩溃时保留尾部，避免日志无限增长占满磁盘
+        if os.path.exists(path) and os.path.getsize(path) > MAX_CRASH_LOG_BYTES:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                tail = handle.read()[-MAX_CRASH_LOG_BYTES // 2:]
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(tail)
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} =====\n{text}\n")
         return path

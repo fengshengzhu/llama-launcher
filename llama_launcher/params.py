@@ -135,6 +135,28 @@ SPECS: tuple[ParamSpec, ...] = (
 
 SPEC_BY_KEY = {spec.key: spec for spec in SPECS}
 
+# 字符串参数与额外参数的长度上限：防止恶意导入的 JSON 撑爆内存 / 界面
+MAX_TEXT_LENGTH = 4096
+MAX_EXTRA_ARGS_LENGTH = 8000
+MAX_EXTRA_ARGS_TOKENS = 128
+
+# 展示、日志与剪贴板中需要脱敏的 flag（实际启动仍使用原始 argv）
+SENSITIVE_FLAGS = frozenset({"--api-key", "--api-key-file"})
+
+
+def redact_command(command: list[str]) -> list[str]:
+    """返回用于界面展示的脱敏副本，不修改原始 argv。"""
+    result = list(command)
+    for index, token in enumerate(result):
+        flag, separator, _inline = token.partition("=")
+        if flag not in SENSITIVE_FLAGS:
+            continue
+        if separator:
+            result[index] = f"{flag}=******"
+        elif index + 1 < len(result) and not result[index + 1].startswith("-"):
+            result[index + 1] = "******"
+    return result
+
 
 def default_values() -> dict[str, Any]:
     """返回一份全新的默认参数值。enable 键用于标记是否把该参数加入命令行。"""
@@ -163,13 +185,16 @@ def coerce(spec: ParamSpec, value: Any) -> Any:
             text = "" if value is None else str(value)
             return text if text in spec.choices else spec.default
         else:
-            return "" if value is None else str(value).strip()
+            if value is None or isinstance(value, (list, dict, tuple, set)):
+                # 复合结构不接受：深层嵌套会让 str() 触发递归错误
+                return ""
+            return str(value).strip()[:MAX_TEXT_LENGTH]
         if spec.minimum is not None:
             result = max(result, spec.minimum)
         if spec.maximum is not None:
             result = min(result, spec.maximum)
         return int(result) if spec.kind == "int" else float(result)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return spec.default
 
 
@@ -200,10 +225,15 @@ def parse_extra_args(extra: str) -> tuple[list[str], str]:
     """解析额外参数，返回 (参数列表, 错误信息)。"""
     if not extra or not extra.strip():
         return [], ""
+    if len(extra) > MAX_EXTRA_ARGS_LENGTH:
+        return [], f"额外参数过长（上限 {MAX_EXTRA_ARGS_LENGTH} 字符）"
     try:
-        return shlex.split(extra, posix=(os.name != "nt")), ""
+        tokens = shlex.split(extra, posix=(os.name != "nt"))
     except ValueError as error:
         return [], f"额外参数引号未闭合：{error}"
+    if len(tokens) > MAX_EXTRA_ARGS_TOKENS:
+        return [], f"额外参数过多（上限 {MAX_EXTRA_ARGS_TOKENS} 项）"
+    return tokens, ""
 
 
 def build_command(binary: str, model: str, values: dict[str, Any], extra_args: str = "") -> list[str]:

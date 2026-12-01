@@ -1,4 +1,4 @@
-"""核心功能 + 主窗口冒烟测试：python tests/smoke_test.py"""
+"""核心功能 + 安全 / 性能回归：python tests/smoke_test.py"""
 
 from __future__ import annotations
 
@@ -17,13 +17,19 @@ from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from llama_launcher import params as P  # noqa: E402
-from llama_launcher.config import ConfigManager  # noqa: E402
+from llama_launcher.config import ConfigManager, _read_json  # noqa: E402
 from llama_launcher.params import (  # noqa: E402
-    build_command, default_values, normalize_values, parse_extra_args, shell_join,
+    build_command, default_values, normalize_values, parse_extra_args,
+    redact_command, shell_join,
 )
-from llama_launcher.platform_utils import inspect_model, port_available  # noqa: E402
-from llama_launcher.runner import HealthChecker, ServerRunner, server_url  # noqa: E402
+from llama_launcher.platform_utils import (  # noqa: E402
+    inspect_model, port_available, validate_host,
+)
+from llama_launcher.runner import (  # noqa: E402
+    MAX_BUFFER_CHARS, MAX_LOG_LINE, HealthChecker, ServerRunner, server_url,
+)
 from llama_launcher.theme import ThemeManager  # noqa: E402
+from llama_launcher.ui import main_window as MW  # noqa: E402
 from llama_launcher.ui.main_window import MainWindow  # noqa: E402
 
 
@@ -61,11 +67,15 @@ def test_normalize_values_is_defensive() -> None:
     assert values["flash_attn"] == ""
     assert values["api_key"] == "12345"
     assert values["port__enabled"] is True
+    # 恶意导入的超长字符串必须被截断
+    assert len(normalize_values({"alias": "A" * 100000})["alias"]) == P.MAX_TEXT_LENGTH
 
 
 def test_extra_args_errors() -> None:
     assert parse_extra_args("--no-mmap --foo bar")[0] == ["--no-mmap", "--foo", "bar"]
     assert parse_extra_args('--path "unterminated')[1]
+    assert parse_extra_args("--foo " * 3000)[1]  # 长度上限
+    assert parse_extra_args("--x " * 200)[1]  # token 数上限
 
 
 def test_gguf_and_port() -> None:
@@ -119,6 +129,111 @@ def test_config_and_presets() -> None:
         os.unlink(os.path.join(ROOT, "tests", "_broken.json"))
 
 
+def test_redaction() -> None:
+    values = default_values()
+    values["api_key"] = "sk-super-secret-123"
+    values["api_key__enabled"] = True
+    command = build_command("llama-server", "m.gguf", values,
+                            "--api-key sk-extra-secret --no-mmap")
+    # 实际启动命令仍包含明文（llama-server 需要）
+    assert "sk-super-secret-123" in command and "sk-extra-secret" in command
+    shown = shell_join(redact_command(command))
+    assert "******" in shown
+    assert "sk-super-secret-123" not in shown
+    assert "sk-extra-secret" not in shown
+    assert "--no-mmap" in shown
+    assert "sk-super-secret-123" in command  # 脱敏不得改动原始 argv
+    assert redact_command(["prog", "--api-key=abc"]) == ["prog", "--api-key=******"]
+
+
+def test_host_validation() -> None:
+    assert validate_host("127.0.0.1") == "127.0.0.1"
+    assert validate_host("0.0.0.0") == "0.0.0.0"
+    assert validate_host("::1") == "::1"
+    for evil in ("evil.com/x", "a@b.com", "host?x", "host#x", "a b",
+                 "ho\x00st", "x" * 300):
+        assert validate_host(evil) == "127.0.0.1", evil
+    assert server_url("evil.com/x", 8080) == "http://127.0.0.1:8080"
+    assert server_url("0.0.0.0", 99999) == "http://127.0.0.1:65535"
+
+
+def test_json_hardening() -> None:
+    directory = tempfile.mkdtemp(prefix="llama-deep-")
+    deep = os.path.join(directory, "deep.json")
+    with open(deep, "w", encoding="utf-8") as handle:
+        handle.write("[" * 2000 + "]" * 2000)
+    # 各版本 Python 的 json 解析器行为不同，关键是读取过程不得抛未捕获异常
+    assert isinstance(_read_json(deep, {"ok": True}), (list, dict))
+
+    huge = os.path.join(directory, "huge.json")
+    with open(huge, "w", encoding="utf-8") as handle:
+        handle.write("x" * (6 * 1024 * 1024))
+    assert _read_json(huge, {"ok": True}) == {"ok": True}  # 超过大小上限
+
+    # 复合结构进入参数值时必须安全回退，不能触发递归崩溃
+    values = normalize_values({"alias": [[[[["x"]]]]], "host": {"a": 1}})
+    assert values["alias"] == "" and values["host"] == ""
+
+
+def test_export_excludes_secrets() -> None:
+    manager = ConfigManager()
+    values = default_values()
+    values["api_key"] = "sk-secret-should-not-export"
+    values["api_key__enabled"] = True
+    presets = {"custom_x": {"name": "x", "builtin": False,
+                            "values": values,
+                            "extra_args": "--api-key sk-extra-leak --no-mmap"}}
+    path = os.path.join(tempfile.mkdtemp(prefix="llama-secret-export-"), "p.json")
+    assert manager.export_presets(presets, path) == 1
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    exported = payload["presets"][0]["values"]
+    assert not any(key.startswith("api_key") for key in exported)
+    assert "sk-secret-should-not-export" not in json.dumps(payload)
+    assert "sk-extra-leak" not in json.dumps(payload)
+
+
+def test_log_bounds(window: MainWindow) -> None:
+    """日志超限后不得再触发全量重绘（原实现每条日志重绘 3000 行）。"""
+    window._clear_log()
+    original_limit = MW.MAX_LOG_LINES
+    original_recolor = window._recolor_log
+    calls = {"n": 0}
+
+    def counted() -> None:
+        calls["n"] += 1
+        return original_recolor()
+
+    MW.MAX_LOG_LINES = 60
+    window._recolor_log = counted  # type: ignore[method-assign]
+    try:
+        for index in range(100):
+            window._append_log(f"line {index}", "text")
+    finally:
+        MW.MAX_LOG_LINES = original_limit
+        window._recolor_log = original_recolor  # type: ignore[method-assign]
+    assert calls["n"] == 0, calls
+    assert len(window._log_entries) <= 60
+    assert window.log_edit.maximumBlockCount() == original_limit
+
+
+def test_log_sanitization(window: MainWindow) -> None:
+    window._clear_log()
+    window._append_log("a\x00b\x1b[31m" + "c" * 5000, "text")
+    text = window.log_edit.toPlainText()
+    assert "\x00" not in text and "\x1b" not in text
+    assert len(window._log_entries[-1][2]) <= MAX_LOG_LINE
+
+
+def test_runner_buffer_bounded() -> None:
+    runner = ServerRunner()
+    lines: list[str] = []
+    runner.output_received.connect(lines.append)
+    runner._drain(b"x" * 50000)  # 完全不含换行的大块输出
+    assert len(runner._buffer) <= MAX_BUFFER_CHARS
+    assert lines and all(len(line) <= MAX_LOG_LINE for line in lines)
+
+
 def main() -> None:
     test_command()
     test_number_format_and_quoting()
@@ -126,6 +241,10 @@ def main() -> None:
     test_extra_args_errors()
     test_gguf_and_port()
     test_config_and_presets()
+    test_redaction()
+    test_host_validation()
+    test_json_hardening()
+    test_export_excludes_secrets()
     assert server_url("0.0.0.0", 8080) == "http://127.0.0.1:8080"
 
     app = QApplication([])
@@ -149,12 +268,23 @@ def main() -> None:
     assert "--public" not in window.current_command()
     assert window._url() == "http://127.0.0.1:8080"
 
+    # 命令预览 / 启动日志不得出现 API Key
+    window.param_panel.apply_values({"api_key": "sk-preview-leak",
+                                    "api_key__enabled": True})
+    assert "sk-preview-leak" not in window.command_edit.toPlainText()
+    assert "******" in window.command_edit.toPlainText()
+
     window._append_log("hello error", "bad")
+    window._append_log("[启动器] 启动 --api-key sk-log-leak", "accent")
+    assert "sk-log-leak" not in window.log_edit.toPlainText()
     before = len(window._log_entries)
     window.theme.apply("dark")
     assert len(window._log_entries) == before
     assert window.log_edit.toPlainText().strip()
     window.theme.apply("light")
+    test_log_bounds(window)
+    test_log_sanitization(window)
+    test_runner_buffer_bounded()
 
     runner = ServerRunner()
     output: list[str] = []

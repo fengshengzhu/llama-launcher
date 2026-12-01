@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QScrollArea, QSizePolicy, QSpinBox, QTabWidget,
@@ -118,7 +118,10 @@ class ParamRow(QWidget):
 
     def _sync_active(self) -> None:
         active = True if self.spec.kind == "flag" else self.toggle.isChecked()
-        self.setProperty("active", "true" if active else "false")
+        marker = "true" if active else "false"
+        if self.property("active") == marker:
+            return  # 状态未变时跳过 QSS 重算
+        self.setProperty("active", marker)
         self.style().unpolish(self)
         self.style().polish(self)
 
@@ -190,6 +193,10 @@ class ParamPanel(QWidget):
         super().__init__(parent)
         self.rows: dict[str, ParamRow] = {}
         self._tab_pages: list[tuple[QScrollArea, list[ParamRow]]] = []
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(self._apply_filter)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(9)
@@ -241,7 +248,8 @@ class ParamPanel(QWidget):
         self._apply_filter()
 
     def _on_row_changed(self) -> None:
-        self._apply_filter()
+        # 拖动 SpinBox 会连续触发，合并筛选刷新，避免每次都遍历并重排 33 行
+        self._filter_timer.start()
         self.paramsChanged.emit()
 
     def _apply_filter(self) -> None:
@@ -253,7 +261,8 @@ class ParamPanel(QWidget):
             count = 0
             for row in rows:
                 visible = row.matches(query, only_enabled)
-                row.setVisible(visible)
+                if visible == row.isHidden():  # 仅在状态变化时改动，避免重复触发布局
+                    row.setVisible(visible)
                 count += int(visible)
             visible_per_tab.append(count)
             visible_total += count
@@ -279,6 +288,8 @@ class ParamPanel(QWidget):
         for key, row in self.rows.items():
             row.set_value(normalized.get(f"{key}__enabled", False), normalized.get(key))
         self._apply_filter()
+        # set_value 屏蔽了子控件信号，需主动通知外部刷新命令预览
+        self.paramsChanged.emit()
 
     def reset(self) -> None:
         self.apply_values(default_values())

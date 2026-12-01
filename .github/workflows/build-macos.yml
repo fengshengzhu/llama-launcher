@@ -67,6 +67,10 @@ jobs:
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
+          if [[ ! "$TAG" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
           cd artifacts
           ls -lh *.zip
           if gh release view "$TAG" >/dev/null 2>&1; then
